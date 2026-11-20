@@ -1,5 +1,6 @@
 import copy
 import json
+from multiprocessing.connection import Listener
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,7 +10,8 @@ import torch
 from torch.utils.data import DataLoader
 
 from dynamol.data import AffinityDataset, collate, tokenize
-from dynamol.model import DynaMolDTA, pocket_loss
+from dynamol.model import DynaMolDTA, pocket_loss, assemble_joint_nodes
+from torch_geometric.utils import to_dense_batch
 from dynamol.engine import regression_metrics, train_folds, restore_model, loader_for, run_epoch
 from dynamol.molunet.utils import get_deg_from_list
 from dynamol.smoke_data import create_fixture
@@ -29,6 +31,30 @@ class IntegrationTests(unittest.TestCase):
                                     pocket_labels=self.root / 'pocket_labels.npz')
         self.config = json.loads((ROOT / 'config.json').read_text())
         self.deg = get_deg_from_list(list(self.data.drugs.values()))
+
+    def test_joint_assembly_matches_reference_and_gradients(self):
+        for indices in ([0], [0, 1, 3]):
+            batch = collate([self.data[i] for i in indices])
+            residues = torch.randn(*batch['protein_mask'].shape, 8, requires_grad=True)
+            flat = torch.randn(batch['drug_graph'].num_nodes, 8, requires_grad=True)
+            atoms, mask = to_dense_batch(flat, batch['drug_graph'].batch)
+            blocks = []
+            for i in range(len(indices)):
+                protein, drug = residues[i, batch['protein_mask'][i]], atoms[i, mask[i]]
+                hub = (protein.mean(0, keepdim=True) + drug.mean(0, keepdim=True)) / 2
+                features = torch.cat([protein, drug, hub])
+                types = features.new_zeros((len(features), 1))
+                types[len(protein):-1] = 1
+                types[-1] = 2
+                blocks.append(torch.cat([features, types], dim=-1))
+            expected = torch.cat(blocks)
+            actual = assemble_joint_nodes(batch, residues, atoms, mask, flat)
+            torch.testing.assert_close(actual, expected)
+            weights = torch.randn_like(actual)
+            reference_grad = torch.autograd.grad((expected * weights).sum(), (residues, flat), retain_graph=True)
+            actual_grad = torch.autograd.grad((actual * weights).sum(), (residues, flat))
+            for a, b in zip(reference_grad, actual_grad):
+                torch.testing.assert_close(a, b)
 
     def test_three_modules_receive_gradients(self):
         model = DynaMolDTA(self.config, self.deg).train()
@@ -67,17 +93,45 @@ class IntegrationTests(unittest.TestCase):
             self.assertTrue(torch.isfinite(loss))
         self.assertEqual(len(tokenize('C' * 540, self.data.vocab)), 542)
 
-    def test_training_checkpoint_and_spawn(self):
+    def test_training_checkpoint(self):
         summary = train_folds(self.data, self.config, self.root / 'run', self.root / 'splits',
-                              folds=2, epochs=1, batch_size=2)
+                              folds=2, epochs=1, batch_size=2, allow_pair_overlap=True)
         self.assertEqual(len(summary['folds']), 2)
         model, checkpoint = restore_model(self.root / 'run/fold0.pt')
         self.assertEqual(checkpoint['data_manifest'], self.data.manifest)
         _, _, predictions = run_epoch(model, loader_for(self.data, checkpoint['splits']['test'], 2, 0), 'cpu')
         np.testing.assert_array_equal(predictions, summary['folds'][0]['predictions'])
+
+    def test_spawn_workers(self):
+        try:
+            listener = Listener(address=None, family='AF_UNIX')
+        except PermissionError:
+            self.skipTest('Container does not permit multiprocessing sockets')
+        else:
+            listener.close()
         loader = DataLoader(self.data, batch_size=2, num_workers=2, collate_fn=collate,
                             multiprocessing_context='spawn')
         self.assertEqual(sum(len(batch['y']) for batch in loader), len(self.data))
+
+    def test_optional_warmup_and_main_checkpoint(self):
+        output = self.root / 'staged'
+        summary = train_folds(self.data, self.config, output, self.root / 'splits',
+                              folds=2, fold=0, epochs=2, warmup_epochs=1, batch_size=2,
+                              scheduler='cosine', grad_clip=0., allow_pair_overlap=True)
+        history = summary['folds'][0]['history']
+        self.assertEqual([r['stage'] for r in history], ['warmup', 'main', 'main'])
+        self.assertEqual(history[0]['lr'], history[1]['lr'])
+        self.assertLess(history[2]['lr'], history[1]['lr'])
+        warmup, wp = restore_model(output / 'fold0_warmup.pt')
+        main, mp = restore_model(output / 'fold0.pt')
+        self.assertEqual(warmup.mode, 'full_online')
+        self.assertEqual(main.mode, self.config['pocket_mode'])
+        self.assertEqual(mp['stage'], 'main')
+        self.assertEqual(mp['training_protocol']['warmup_epochs'], 1)
+        batch = collate([self.data[0]])
+        with torch.no_grad():
+            _, auxiliary = warmup(batch, True)
+        self.assertTrue((auxiliary['pocket_scores'][batch['protein_mask']] == 1).all())
 
     def test_ci_with_ties(self):
         self.assertEqual(regression_metrics([3, 1, 2], [3, 1, 2])['ci'], 1.)

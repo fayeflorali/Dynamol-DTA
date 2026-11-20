@@ -10,6 +10,7 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
 from torch_geometric.data import Data, Batch
+from torch_geometric.utils import coalesce
 from rdkit import Chem
 
 from .build_vocab import WordVocab
@@ -90,7 +91,7 @@ def joint_graph(drug, contact_edges, residue_count):
                        torch.stack([nodes, nodes]),
                        torch.stack([torch.arange(hub), torch.full((hub,), hub)]),
                        torch.stack([torch.full((hub,), hub), torch.arange(hub)])], dim=1)
-    return Data(edge_index=torch.unique(edges, dim=1), num_nodes=hub + 1)
+    return Data(edge_index=coalesce(edges, num_nodes=hub + 1), num_nodes=hub + 1)
 
 
 class AffinityDataset(Dataset):
@@ -188,10 +189,26 @@ def collate(samples):
     lengths = torch.tensor([len(sample['protein_esm']) for sample in samples])
     batch['protein_mask'] = torch.arange(batch['protein_esm'].shape[1])[None, :] < lengths[:, None]
     batch['smiles_mask'] = batch['smiles_tokens'].ne(0)
+    batch['smiles_lengths'] = torch.tensor([len(sample['smiles_tokens']) for sample in samples])
     batch['pocket_label_valid'] = torch.tensor([sample['pocket_label_valid'] for sample in samples])
     batch['y'] = torch.tensor([sample['y'] for sample in samples], dtype=torch.float32)
+    # Build the node permutation on CPU; forward needs no per-sample CUDA
+    # boolean indexing (which synchronizes to discover each output size).
+    width = batch['protein_esm'].shape[1]
+    protein_size = len(samples) * width
+    atom_counts = [sample['drug_graph'].num_nodes for sample in samples]
+    atom_size = sum(atom_counts)
+    order, atom_offset = [], 0
+    for i, (length, atoms) in enumerate(zip(lengths.tolist(), atom_counts)):
+        order.extend(range(i * width, i * width + length))
+        order.extend(range(protein_size + atom_offset, protein_size + atom_offset + atoms))
+        order.append(protein_size + atom_size + i)
+        atom_offset += atoms
+    batch['joint_node_order'] = torch.tensor(order, dtype=torch.long)
     return batch
 
 
 def to_device(batch, device):
-    return {key: value.to(device) for key, value in batch.items()}
+    # pack_padded_sequence requires CPU lengths even when the model runs on CUDA.
+    return {key: value if key == 'smiles_lengths' else value.to(device)
+            for key, value in batch.items()}

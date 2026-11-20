@@ -16,6 +16,16 @@ def masked_mean(values, mask):
     return (values * weights).sum(1) / weights.sum(1).clamp_min(1)
 
 
+def assemble_joint_nodes(batch, gated_residues, atoms, atom_mask, atoms_flat):
+    hubs = (masked_mean(gated_residues, batch['protein_mask']) +
+            masked_mean(atoms, atom_mask)) / 2
+    features = torch.cat([gated_residues.flatten(0, 1), atoms_flat, hubs])
+    types = torch.cat([features.new_zeros((gated_residues.shape[0] * gated_residues.shape[1], 1)),
+                       features.new_ones((atoms_flat.shape[0], 1)),
+                       features.new_full((hubs.shape[0], 1), 2)])
+    return torch.cat([features, types], dim=-1).index_select(0, batch['joint_node_order'])
+
+
 class DynaMolDTA(nn.Module):
     def __init__(self, config, deg, smiles_vocab_size=46):
         super().__init__()
@@ -74,18 +84,8 @@ class DynaMolDTA(nn.Module):
         gated_residues = residues * gates.unsqueeze(-1)
 
         # The two PyG batches have different topologies and must never share edge_index.
-        node_blocks = []
-        for i in range(residues.shape[0]):
-            protein_nodes = gated_residues[i, residue_mask[i]]
-            drug_nodes = atoms[i, atom_mask[i]]
-            hub = (protein_nodes.mean(0, keepdim=True) + drug_nodes.mean(0, keepdim=True)) / 2
-            features = torch.cat([protein_nodes, drug_nodes, hub])
-            node_type = features.new_zeros((len(features), 1))
-            node_type[len(protein_nodes):-1] = 1
-            node_type[-1] = 2
-            node_blocks.append(torch.cat([features, node_type], dim=-1))
         graph = batch['joint_graph']
-        x = torch.cat(node_blocks)
+        x = assemble_joint_nodes(batch, gated_residues, atoms, atom_mask, atoms_flat)
         if x.shape[0] != graph.num_nodes:
             raise ValueError('Joint graph nodes are not aligned with residue/atom features')
         graph_output = self.joint_gin(x, graph.edge_index, graph.batch)
@@ -93,7 +93,7 @@ class DynaMolDTA(nn.Module):
         tokens = batch['smiles_tokens']
         smiles_mask = batch['smiles_mask']
         embedded = self.smiles_input(self.smiles_embedding(tokens))
-        packed = pack_padded_sequence(embedded, smiles_mask.sum(1).cpu(),
+        packed = pack_padded_sequence(embedded, batch['smiles_lengths'],
                                       batch_first=True, enforce_sorted=False)
         packed, _ = self.smiles_encoder(packed)
         smiles, _ = pad_packed_sequence(packed, batch_first=True, total_length=tokens.shape[1])

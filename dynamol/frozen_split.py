@@ -251,7 +251,7 @@ def _check(payload, path, n_rows, fold, n_folds, csv_path):
                     key, path, n_rows
                 )
             )
-        if len(array) != sizes[key]:
+        if not payload.get('pair_grouped', False) and len(array) != sizes[key]:
             raise ValueError(
                 'Frozen split {} has {} {!r} indices, expected {} ({} of {} '
                 'rows). A file holding a different val/train convention is the '
@@ -270,6 +270,19 @@ def _check(payload, path, n_rows, fold, n_folds, csv_path):
             'Frozen split {} does not partition the {} rows: train / val / '
             'test overlap or leave rows out.'.format(path, n_rows)
         )
+
+
+
+    if payload.get('pair_grouped', False):
+        import sys
+        from pathlib import Path
+        import pandas as pd
+        root = Path(__file__).resolve().parents[1]
+        if root.name == 'DynaMol-DTA':
+            root = root.parent
+        sys.path.insert(0, str(root))
+        from comparison.protocol import require_disjoint_pairs
+        require_disjoint_pairs(pd.read_csv(csv_path), arrays)
 
 
 def _dump(payload, path):
@@ -336,7 +349,7 @@ def load_or_create_fold_split(dataset, fold, n_folds, split_mode, csv_path,
             payload = json.load(handle)
         _check(payload, path, n_rows, fold, n_folds, csv_path)
         if verbose:
-            sizes = _expected_sizes(n_rows, fold, n_folds)
+            sizes = {key: len(payload[key]) for key in SPLIT_KEYS}
             print('Frozen split loaded: {} (rows {}, train {} / val {} / '
                   'test {} -- {})'.format(
                       path,

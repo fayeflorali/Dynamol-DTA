@@ -33,10 +33,12 @@ SMILES BiLSTM + ESM 残基 → 序列交互注意力 → 与图表示融合 → 
 pip install -r requirements.txt
 ```
 
+本工作区的独立环境位于 `.venv/`，可用 `source .venv/bin/activate` 激活，或直接用 `.venv/bin/python train.py ...`。该环境包含 CUDA 12.8 版 PyTorch；运行 GPU 训练前仍须确认 `nvidia-smi` 正常且 `torch.cuda.is_available()` 返回 `True`。如需管理依赖，可使用 `uv pip install --python .venv/bin/python -r requirements.txt`。
+
 CUDA 版 PyTorch/PyG 应按对应 CUDA 版本安装。在线提取 ESM-2 另需 `pip install fair-esm`；
 已有缓存时，训练过程不需要加载 fair-esm 或下载 ESM 模型。
 
-本机已使用 `C:/Users/11392/miniconda3/envs/dmff-cpu/python.exe` 完成 CPU 验证。
+当前工作区已使用 `/data/chenjunbai/dmff/dmff/bin/python` 完成 CPU 验证。
 
 ## 先验证代码
 
@@ -44,12 +46,16 @@ CUDA 版 PyTorch/PyG 应按对应 CUDA 版本安装。在线提取 ESM-2 另需 
 
 ```sh
 python -m unittest tests.test_integration -v
-python smoke_test.py
 ```
 
-`smoke_test.py` 创建 10 条临时用途的合成数据并保存到独立运行目录，完成一折训练、验证、测试及预测重放。
-**合成 ESM 特征不是实际 ESM-2 提取结果，测试分数不能用于汇报模型效果。**
-已有一次验证产物位于 `runs/smoke_verified/`，其中包括 `fold0.pt`、`metrics.json` 和输入数据。
+集成测试使用临时合成数据验证前向、反向、训练和 checkpoint 恢复；合成特征的分数不能用于汇报模型效果。
+当前容器不允许多进程 DataLoader 所需的 socket，因此多 worker 检查会跳过；训练请使用 `--workers 0`。
+
+默认每折执行 100 轮端到端训练，单卡、多卡和直接调用训练函数采用相同默认值；可通过 `--epochs` 覆盖。最佳检查点按验证集 MSE 选择。支持可选预热，默认预热为 0 轮。历史实验使用各自保存的代码快照与轮数；KIBA 自动调度已取消。
+
+学习率默认与当前 DMFF 采用相同规则：Adam，初始学习率 0.001，余弦退火最低学习率 0.00001，每个阶段的 `T_max` 等于该阶段轮数，每轮训练后更新。单卡、多卡及直接调用训练函数均默认 `cosine`。这不代表训练预算已对齐：DMFF 默认预热 100 轮加主训练 200 轮，DynaMol 仍默认无预热、主训练 100 轮；阶段长度不同，实际学习率序列也不同。
+
+实验控制、可选预热和共享分组划分见 [比较协议](../comparison/README.md)。新增默认设置：batch size 128、梯度裁剪关闭、cuDNN deterministic 开启；默认轮数仍为 100，预热为 0。
 
 ## 准备真实数据
 
@@ -85,10 +91,41 @@ python extract_esm2_features.py --dataset davis --csv /path/davis_processed.csv 
 将示例路径替换为实际路径。相对 CLI 路径按当前工作目录解析，默认词表/配置按脚本目录解析。
 
 ```sh
-python train.py --csv /path/davis_processed.csv --esm-dir /path/esm2_embedding_davis --contact-dir /path/target_contact_map_davis --device cuda:0 --epochs 100 --batch-size 32
+python train.py --csv /path/davis_processed.csv --esm-dir /path/esm2_embedding_davis --contact-dir /path/target_contact_map_davis --device cuda:0 --epochs 100 --batch-size 128
 ```
 
 默认五折；加 `--fold 0` 只运行第一折。`--workers 2` 可启用数据加载子进程。
+
+### 四张 GPU 并行跑五折
+
+在本目录执行（每折 batch size 为 128，每折训练 100 轮）：
+
+```sh
+.venv/bin/python -u train_multigpu.py \
+  --csv davis_processed_300_add_range.csv \
+  --esm-dir esm2_embedding_davis \
+  --contact-dir /data/chenjunbai/dmff/DMFF-DP1/target_contact_map_davis \
+  --gpus 0,1,2,3 \
+  --folds 5 --epochs 100 --batch-size 128 --workers 0 \
+  --output runs/davis_5fold_bs128_4gpu
+```
+
+调度器先在四张卡上分别运行 fold 0–3，某张卡完成后自动运行 fold 4。
+每折为独立进程和独立模型，沿用固定数据划分与 `seed + fold` 随机种子；
+`batch-size` 是单折、单卡的批次大小，不需要乘以卡数。
+`--gpus` 指定当前进程可见的 CUDA 编号，遵循 `CUDA_VISIBLE_DEVICES`；
+多卡入口由 `--gpus` 决定设备，不使用继承的 `--device`，也不接受 `--fold`。
+
+输出目录必须为空或尚不存在，防止混入旧结果。每折输出位于
+`<output>/foldN/`：`train.log` 为完整日志，`foldN.pt` 为验证集选择的最佳模型，
+`foldN.json` 含测试指标与训练历史。全部成功后，顶层 `metrics.json`
+汇总五折结果和 `mean_mse`。任意一折失败时调度器报错并停止其他子进程，
+保留已有日志和模型；Ctrl+C 也会清理训练子进程。
+
+日志和训练历史中的 `train_seconds` 记录训练耗时，`epoch_seconds`
+记录训练加验证耗时，不含保存 checkpoint 的时间。
+可先用 `--epochs 1` 和新的输出目录验证完整五折流程。
+
 初次调试可用 CPU、小批次和一轮训练；实际数据仍需完整且各划分非空。
 `--output` 可指定运行目录，默认创建带时间戳的新目录。
 
@@ -134,4 +171,26 @@ checkpoint 包含 config、PNA 度分布、词表尺寸、模型参数、样本�
 - `dynamol/engine.py`：训练、指标、保存/恢复。
 - `train.py`、`evaluate.py`：有主入口保护的命令行入口。
 
-这是经过小规模功能验证的初版合并实现，尚未在真实 Davis/KIBA 数据上完成训练或效果比较。
+Davis 完整五折训练已完成，结果位于 `runs/davis_5fold_bs128_4gpu_20261104_005314/`。DMFF 与 DynaMol 的五折对比见 [组会汇报](../reports/davis_5fold_group_meeting_20261105.md)。KIBA 正式实验位于 `runs/kiba_sequential_5fold_20261105_012401/`；自动调度已按用户要求取消，不会自动启动 DynaMol；取消状态见该目录的 `status.json`。
+
+
+cd /data/chenjunbai/dmff/DynaMol-DTA
+source .venv/bin/activate
+
+set -o pipefail
+mkdir -p runs/davis_gpu_fold0
+
+python train.py \
+  --csv davis_processed_300_add_range.csv \
+  --esm-dir esm2_embedding_davis \
+  --contact-dir /data/chenjunbai/dmff/DMFF-DP1/target_contact_map_davis \
+  --device cuda:0 \
+  --epochs 100 \
+  --batch-size 8 \
+  --workers 0 \
+  --folds 5 \
+  --fold 0 \
+  --output runs/davis_gpu_fold0 \
+  2>&1 | tee runs/davis_gpu_fold0/train.log
+
+  tail -f runs/davis_gpu_fold0/train.log
