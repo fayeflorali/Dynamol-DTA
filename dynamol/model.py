@@ -39,6 +39,13 @@ class DynaMolDTA(nn.Module):
             raise ValueError('hidden_dim must be even; gate_floor must be in [0, 1)')
         self.protein_encoder = nn.Sequential(
             nn.Linear(config['esm_dim'], dim), nn.LayerNorm(dim), nn.Dropout(dropout))
+        # Missing options retain the architecture stored in older checkpoints.
+        self.use_protein_sequence_encoder = config.get('protein_sequence_encoder', False)
+        if self.use_protein_sequence_encoder:
+            self.protein_sequence_encoder = nn.LSTM(
+                dim, dim // 2, num_layers=2, batch_first=True,
+                bidirectional=True, dropout=dropout)
+            self.protein_sequence_norm = nn.LayerNorm(dim)
         mol_config = copy.deepcopy(config['molunet'])
         mol_config['deg'] = deg
         self.molunet = MolUnetEncoder(mol_config)
@@ -57,8 +64,17 @@ class DynaMolDTA(nn.Module):
         self.smiles_attention = LinkAttention(dim, 8)
         self.protein_attention = LinkAttention(dim, 8)
         self.joint_attention = LinkAttention(dim, 8)
-        self.sequence_projection = nn.Sequential(
-            nn.Linear(dim * 3, dim * 2), nn.ReLU(), nn.Dropout(dropout))
+        self.use_dmff_sequence_fusion = config.get('dmff_sequence_fusion', False)
+        if self.use_dmff_sequence_fusion:
+            self.sequence_ffn = nn.Sequential(
+                nn.Linear(dim * 3, dim * 4), nn.ReLU(), nn.Dropout(dropout),
+                nn.Linear(dim * 4, dim * 3))
+            self.sequence_projection = nn.Sequential(
+                nn.Linear(dim * 3, dim * 8), nn.ReLU(), nn.Dropout(dropout),
+                nn.Linear(dim * 8, dim * 2), nn.ReLU(), nn.Dropout(dropout))
+        else:
+            self.sequence_projection = nn.Sequential(
+                nn.Linear(dim * 3, dim * 2), nn.ReLU(), nn.Dropout(dropout))
         self.joint_gin = GINConvNet(num_features_xd=dim + 1, n_output=dim * 2,
                                     dropout=dropout)
         self.predictor = nn.Sequential(
@@ -67,6 +83,15 @@ class DynaMolDTA(nn.Module):
     def forward(self, batch, return_auxiliary=False):
         residue_mask = batch['protein_mask']
         residues = self.protein_encoder(batch['protein_esm'])
+        if self.use_protein_sequence_encoder:
+            # Packing keeps padding out of both directions of the LSTM.
+            lengths = residue_mask.sum(dim=1).cpu()
+            packed = pack_padded_sequence(residues, lengths, batch_first=True,
+                                          enforce_sorted=False)
+            packed, _ = self.protein_sequence_encoder(packed)
+            residues, _ = pad_packed_sequence(
+                packed, batch_first=True, total_length=residue_mask.shape[1])
+            residues = self.protein_sequence_norm(residues)
         residues = residues * residue_mask.unsqueeze(-1)
         query = self.mol_query(masked_mean(residues, residue_mask))
         scales, _, _ = self.molunet(batch['drug_graph'], query=query)
@@ -104,7 +129,10 @@ class DynaMolDTA(nn.Module):
         pr_out, _ = self.protein_attention(residues, pr_mask)
         pair_out, _ = self.joint_attention(torch.cat([smiles, residues], dim=1),
                                           torch.cat([sm_mask, pr_mask], dim=-1))
-        sequence_output = self.sequence_projection(torch.cat([sm_out, pr_out, pair_out], dim=-1))
+        sequence_features = torch.cat([sm_out, pr_out, pair_out], dim=-1)
+        if self.use_dmff_sequence_fusion:
+            sequence_features = sequence_features + self.sequence_ffn(sequence_features)
+        sequence_output = self.sequence_projection(sequence_features)
         prediction = self.predictor(torch.cat([graph_output, sequence_output], dim=-1)).squeeze(-1)
         return (prediction, pocket) if return_auxiliary else prediction
 

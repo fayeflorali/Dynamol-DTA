@@ -33,7 +33,8 @@ def run_parallel(args, gpus):
                 for key in ('csv', 'esm_dir', 'contact_dir', 'vocab', 'config',
                             'pocket_labels', 'split_dir', 'folds', 'epochs',
                             'batch_size', 'workers', 'seed', 'lr', 'threads',
-                            'scheduler', 'eta_min', 'grad_clip', 'warmup_epochs', 'warmup_mode'):
+                            'scheduler', 'eta_min', 'grad_clip', 'warmup_epochs', 'warmup_mode',
+                            'early_stopping_patience'):
                     value = getattr(args, key, None)
                     if value is not None:
                         command.extend(['--' + key.replace('_', '-'), str(value)])

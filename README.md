@@ -8,7 +8,7 @@ Dynamic Pocket-guided Multiscale Molecular Learning for Drug–Target Affinity P
 ## 当前模型
 
 ```text
-蛋白质窗口 → 冻结 ESM-2 缓存 [L,640] → 可训练投影 [L,256]
+蛋白质窗口 → 冻结 ESM-2 缓存 [L,640] → 可训练投影 → 双向 LSTM [L,256]
                                              ├→ masked mean → MolUNet query
 药物 SMILES → RDKit 原子/键图 → MolUNet → 多尺度原子表示 [A,256]
                                              ↓
@@ -16,16 +16,20 @@ Dynamic Pocket-guided Multiscale Molecular Learning for Drug–Target Affinity P
                                              ↓
                      门控残基 + 药物原子 + 全局节点 → 联合图 GIN
                                              ↓
-SMILES BiLSTM + ESM 残基 → 序列交互注意力 → 与图表示融合 → 亲和力
+SMILES BiLSTM + 蛋白 BiLSTM → 三路序列注意力 → 残差前馈层
+                                             ↓
+                           768→2048→512 融合 → 与图表示融合 → 亲和力
 ```
 
-- ESM-2 本体冻结并离线提取；投影层、MolUNet、选择器、GIN、预测头在线训练。
+- ESM-2 离线提取；投影层、两层蛋白双向 LSTM（每方向128维）、MolUNet、选择器、GIN和预测头参与训练。蛋白 LSTM 按真实序列长度处理，padding 不参与序列编码。
 - 药物图仅有 RDKit 原子和化学键；联合图有残基、原子、全局节点。两套边索引分别管理。
 - MolUNet 解池化输出与 RDKit 原子顺序一致，避免通过 SMILES token 推测图节点编号。
-- 保留 DMFF 风格双向 SMILES LSTM 和三路序列注意力；融合头是新模型的实现，不能视为旧模型权重直接拼接。
+- 三路序列注意力输出经 `768→1024→768` 残差前馈层，再经 `768→2048→512` 融合层，与 DMFF 的序列融合规模一致。
 - 口袋默认采用 DP1 的 straight-through 二值门控和 0.5 残差信号下限，并不删除节点/边。
 - `pocket_ratio=0.15` 是软分数初始化先验，不是严格选择 15% 残基的 top-k。
 - 当前口袋在 CSV 已给定的蛋白质窗口内建模，不是全长蛋白质口袋搜索。
+
+默认配置启用 `protein_sequence_encoder=true` 和 `dmff_sequence_fusion=true`。两项可以独立设为 `false`，用于比较各自贡献。历史模型按 checkpoint 内保存的配置恢复；缺少这两个配置项时沿用原结构。
 
 ## 环境
 
@@ -45,11 +49,13 @@ CUDA 版 PyTorch/PyG 应按对应 CUDA 版本安装。在线提取 ESM-2 另需 
 从本目录执行：
 
 ```sh
-python -m unittest tests.test_integration -v
+python -m unittest tests.test_integration tests.test_multigpu tests.test_protein_fusion tests.test_early_stopping -v
 ```
 
 集成测试使用临时合成数据验证前向、反向、训练和 checkpoint 恢复；合成特征的分数不能用于汇报模型效果。
 当前容器不允许多进程 DataLoader 所需的 socket，因此多 worker 检查会跳过；训练请使用 `--workers 0`。
+
+支持 `--early-stopping-patience 30`：每个阶段验证 MSE 连续30轮未降低时结束该阶段，恢复该阶段验证集最佳模型。默认值0关闭早停。`--epochs` 指定主训练上限，测试成绩使用验证集选出的最佳模型计算。
 
 默认每折执行 100 轮端到端训练，单卡、多卡和直接调用训练函数采用相同默认值；可通过 `--epochs` 覆盖。最佳检查点按验证集 MSE 选择。支持可选预热，默认预热为 0 轮。历史实验使用各自保存的代码快照与轮数；KIBA 自动调度已取消。
 

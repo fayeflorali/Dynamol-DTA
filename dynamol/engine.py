@@ -14,10 +14,7 @@ from .molunet.utils import get_deg_from_list
 from . import frozen_split
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-try:
-    from comparison.protocol import seed_everything, regression_metrics, make_scheduler, require_disjoint_pairs
-except ModuleNotFoundError:
-    from comparison.protocol import seed_everything, regression_metrics, make_scheduler, require_disjoint_pairs
+from comparison.protocol import seed_everything, regression_metrics, make_scheduler, require_disjoint_pairs
 
 
 def run_epoch(model, loader, device, optimizer=None, grad_clip=0.):
@@ -75,7 +72,10 @@ def restore_model(path, device='cpu'):
 def train_folds(dataset, config, output_dir, split_dir, folds=5, fold=None,
                 epochs=100, batch_size=128, workers=0, device='cpu', seed=0, lr=1e-3,
                 scheduler='cosine', eta_min=1e-5, grad_clip=0., deterministic=True,
-                warmup_epochs=0, warmup_mode='full_online', allow_pair_overlap=False):
+                warmup_epochs=0, warmup_mode='full_online', allow_pair_overlap=False,
+                early_stopping_patience=0):
+    if early_stopping_patience < 0:
+        raise ValueError('early_stopping_patience must be nonnegative')
     if warmup_epochs < 0 or grad_clip < 0:
         raise ValueError('warmup_epochs and grad_clip must be nonnegative')
     if warmup_mode not in ('full_online', 'same'):
@@ -97,6 +97,7 @@ def train_folds(dataset, config, output_dir, split_dir, folds=5, fold=None,
     protocol = dict(epochs=epochs, warmup_epochs=warmup_epochs, warmup_mode=warmup_mode,
                     scheduler=scheduler, eta_min=eta_min, grad_clip=grad_clip, deterministic=deterministic,
                     batch_size=batch_size, lr=lr, seed=seed, allow_pair_overlap=allow_pair_overlap,
+                    early_stopping_patience=early_stopping_patience,
                     phase_transition="restore_best_validation_checkpoint_and_reset_optimizer",
                     checkpoint_selection="validation_mse", metric_version="shared_float64_v1", torch_version=torch.__version__,
                     cuda_version=torch.version.cuda, source_root=str(Path(__file__).resolve().parents[1]))
@@ -119,6 +120,7 @@ def train_folds(dataset, config, output_dir, split_dir, folds=5, fold=None,
                    for key, value in indices.items()}
         checkpoint_path = output_dir / f'fold{fold_id}.pt'
         history = []
+        stage_results = []
         stages = ([('warmup', warmup_epochs)] if warmup_epochs else []) + [('main', epochs)]
         for stage, stage_epochs in stages:
             stage_config = copy.deepcopy(config)
@@ -131,6 +133,8 @@ def train_folds(dataset, config, output_dir, split_dir, folds=5, fold=None,
             stage_checkpoint = (output_dir / f'fold{fold_id}_warmup.pt'
                                 if stage == 'warmup' else checkpoint_path)
             best = float('inf')
+            best_epoch = 0
+            stale_epochs = 0
             for epoch in range(1, stage_epochs + 1):
                 if torch.device(device).type == 'cuda':
                     torch.cuda.synchronize(device)
@@ -148,6 +152,8 @@ def train_folds(dataset, config, output_dir, split_dir, folds=5, fold=None,
                       f"val_mse={valid_metrics['mse']:.6f}", flush=True)
                 if valid_metrics['mse'] < best:
                     best = valid_metrics['mse']
+                    best_epoch = epoch
+                    stale_epochs = 0
                     torch.save({'format_version': 1, 'model_name': 'DynaMol-DTA',
                                 'config': stage_config,
                                 'state_dict': {key: value.detach().cpu().clone()
@@ -157,15 +163,26 @@ def train_folds(dataset, config, output_dir, split_dir, folds=5, fold=None,
                                 'splits': {key: value.tolist() for key, value in indices.items()},
                                 'seed': seed + fold_id, 'epoch': epoch, 'stage': stage,
                                 'training_protocol': protocol, 'validation': valid_metrics}, stage_checkpoint)
+                else:
+                    stale_epochs += 1
                 if schedule is not None:
                     schedule.step()
+                if early_stopping_patience and stale_epochs >= early_stopping_patience:
+                    print(f'early_stop fold={fold_id} stage={stage} epoch={epoch} '
+                          f'patience={early_stopping_patience} best_epoch={best_epoch} '
+                          f'best_val_mse={best:.6f}', flush=True)
+                    break
+            stage_results.append(dict(stage=stage, epochs_completed=epoch,
+                                      best_epoch=best_epoch, best_val_mse=best,
+                                      stopped_early=epoch < stage_epochs))
             # Carry the best validation weights into the next stage, not the last epoch.
             model, _ = restore_model(stage_checkpoint, device)
         # Test only the checkpoint selected by validation MSE.
         model, _ = restore_model(checkpoint_path, device)
         metrics, labels, predictions = run_epoch(model, loaders['test'], device)
         result = {'fold': fold_id, 'metrics': metrics, 'test_indices': indices['test'].tolist(),
-                  'labels': labels, 'predictions': predictions, 'history': history}
+                  'labels': labels, 'predictions': predictions, 'history': history,
+                  'stages': stage_results}
         (output_dir / f'fold{fold_id}.json').write_text(json.dumps(result, indent=2, allow_nan=False))
         results.append(result)
         del loaders

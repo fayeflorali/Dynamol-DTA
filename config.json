@@ -3,6 +3,8 @@
   "esm_dim": 640,
   "hidden_dim": 256,
   "dropout": 0.2,
+  "protein_sequence_encoder": true,
+  "dmff_sequence_fusion": true,
   "pocket_mode": "dynamic_pocket",
   "pocket_ratio": 0.15,
   "pocket_temperature": 0.5,

@@ -25,6 +25,8 @@ def build_parser():
     parser.add_argument('--fold', type=int)
     parser.add_argument('--epochs', type=int, default=100,
                         help='Training epochs per fold (default: 100, end-to-end)')
+    parser.add_argument('--early-stopping-patience', type=int, default=0,
+                        help='Stop after this many epochs without lower validation MSE; 0 disables')
     parser.add_argument('--batch-size', type=int, default=128)
     parser.add_argument('--scheduler', choices=['constant', 'cosine'], default='cosine',
                         help='Default: cosine, matching DMFF; T_max is the number of epochs in each stage')
@@ -50,6 +52,8 @@ def main():
     args = build_parser().parse_args()
     if args.epochs < 1 or args.warmup_epochs < 0 or args.grad_clip < 0 or args.threads < 1:
         raise ValueError('Require positive epochs/threads and nonnegative warmup/grad-clip')
+    if args.early_stopping_patience < 0:
+        raise ValueError('early-stopping-patience must be nonnegative')
     torch.set_num_threads(args.threads)
     config = json.loads(Path(args.config).read_text(encoding='utf-8'))
     dataset = AffinityDataset(args.csv, args.esm_dir, args.contact_dir, args.vocab,
@@ -58,7 +62,8 @@ def main():
                           args.epochs, args.batch_size, args.workers, args.device, args.seed, args.lr,
                           scheduler=args.scheduler, eta_min=args.eta_min, grad_clip=args.grad_clip,
                           deterministic=args.deterministic, warmup_epochs=args.warmup_epochs,
-                          warmup_mode=args.warmup_mode, allow_pair_overlap=args.allow_pair_overlap)
+                          warmup_mode=args.warmup_mode, allow_pair_overlap=args.allow_pair_overlap,
+                          early_stopping_patience=args.early_stopping_patience)
     print(f"mean_test_mse={result['mean_mse']:.6f}; output={args.output}")
 
 
